@@ -41,3 +41,42 @@ unsupported. This baseline has no vector instruction selection, overlapped
 DMA schedule, Cube matrix primitives or autotuning. Large fused kernels can
 therefore be slow; target performance optimizations belong to subsequent
 changes.
+
+Investigating native process failures
+------------------------------------
+
+For the CANN 8.1 compatibility investigation, use the runtime probe from the
+compiler checkout being tested. Activate the matching Python environment and
+source CANN's environment first, then run:
+
+.. code-block:: console
+
+   python scripts/probe_ascendc_runtime.py \
+       --ntops-repo /path/to/ntops.lab \
+       --output-dir /persistent/results/runtime-probe
+
+The parent process runs four fresh child processes in order:
+
+* ``torch`` performs a PyTorch reference calculation and synchronization.
+* ``import`` also imports NineToothed from the selected compiler checkout.
+* ``load`` compiles and loads an empty native kernel library without launching it.
+* ``launch`` launches that empty kernel and checks synchronization and an
+  unchanged output sentinel.
+
+Each child has its own compilation cache, log and report. The parent considers a
+stage successful only when its body checks complete **and** the process exits
+with status zero. A crash during interpreter or library shutdown remains a
+failure even if the child's checks finished. Execution stops at the first failed
+stage; ``--stages load`` can select a single stage for a later comparison.
+
+The reports record source revisions, actual module paths, generated sources and
+libraries. On Linux, loaded-library mappings are saved before normal exit to
+help investigate runtime or library cleanup. The probe does not change the
+production emitter or launcher, validate add arithmetic, or measure performance.
+An empty kernel can have its guards optimized away, so a successful launch does
+not establish that nonempty kernels or their memory accesses are correct.
+
+First investigate the earliest failing stage. Import failures concern Python
+loading; load-only failures narrow the investigation to compilation, library
+loading or shutdown; failures appearing only after launch require a comparison
+of native launch and cleanup. Keep the original failing add result separately.
