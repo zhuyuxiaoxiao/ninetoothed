@@ -99,15 +99,19 @@ def terminate_group(process):
         process.wait()
 
 
-def run_child(command, *, report_path, log_path, cwd, timeout):
+def run_child(command, *, report_path, log_path, cwd, timeout, loader_debug=False):
     """Judge a worker using its actual exit, including late crashes."""
     started = time.monotonic()
     timed_out = False
+    child_env = dict(os.environ, PYTHONNOUSERSITE="1")
+
+    if loader_debug:
+        child_env.update(LD_DEBUG="libs,files", LD_DEBUG_OUTPUT=str(cwd / "loader"))
 
     with log_path.open("w") as log:
         process = subprocess.Popen(
             command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True, env=dict(os.environ, PYTHONNOUSERSITE="1"),
+            start_new_session=True, env=child_env,
         )
 
         try:
@@ -150,9 +154,13 @@ def run_child(command, *, report_path, log_path, cwd, timeout):
             signal_name = signal.Signals(-returncode).name
         except ValueError:
             signal_name = f"SIGNAL_{-returncode}"
+
+    loader_path = cwd / f"loader.{process.pid}"
+
     return {
         "passed": returncode == 0 and body_ok and not timed_out,
         "body_ok": body_ok,
+        "pid": process.pid,
         "returncode": returncode,
         "signal": signal_name,
         "timed_out": timed_out,
@@ -160,6 +168,8 @@ def run_child(command, *, report_path, log_path, cwd, timeout):
         "log": str(log_path),
         "worker_report": str(report_path),
         "last_milestone": worker.get("milestone"),
+        "loader_debug": loader_debug,
+        "loader_log": str(loader_path) if loader_debug and loader_path.is_file() else None,
     }
 
 
@@ -330,6 +340,10 @@ def main(argv=None):
     parser.add_argument("--ntops-repo", type=Path, required=True)
     parser.add_argument("--stages", default=",".join(STAGES))
     parser.add_argument("--timeout", type=float, default=180)
+    parser.add_argument(
+        "--loader-debug", action="store_true",
+        help="Write child dynamic-loader activity to per-stage loader.PID logs.",
+    )
     parser.add_argument("--worker", choices=STAGES, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     stages = args.stages.split(",")
@@ -355,7 +369,8 @@ def main(argv=None):
 
     summary = {"scope": "AscendC empty-kernel/process-exit diagnostic",
                "add_correctness_validated": False, "performance_measured": False,
-               "planned_stages": stages, "stages": {}, "passed": False}
+               "planned_stages": stages, "loader_debug": args.loader_debug,
+               "stages": {}, "passed": False}
     write_json(summary_path, summary)
 
     for stage in stages:
@@ -367,12 +382,15 @@ def main(argv=None):
                    "--ntops-repo", str(ntops)]
         result = run_child(
             command, report_path=stage_dir / "worker.json", log_path=stage_dir / "worker.log",
-            cwd=stage_dir, timeout=args.timeout,
+            cwd=stage_dir, timeout=args.timeout, loader_debug=args.loader_debug,
         )
         summary["stages"][stage] = result
         write_json(summary_path, summary)
         print(f"END {stage}: passed={result['passed']} returncode={result['returncode']} "
               f"signal={result['signal']} timed_out={result['timed_out']}", flush=True)
+
+        if result["loader_log"]:
+            print(f"Loader log: {result['loader_log']}", flush=True)
 
         if not result["passed"]:
             print(f"Stopped; inspect {summary_path}", flush=True)

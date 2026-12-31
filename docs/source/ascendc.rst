@@ -80,3 +80,20 @@ First investigate the earliest failing stage. Import failures concern Python
 loading; load-only failures narrow the investigation to compilation, library
 loading or shutdown; failures appearing only after launch require a comparison
 of native launch and cleanup. Keep the original failing add result separately.
+
+When a container does not permit debugger tracing, collect the dynamic loader's
+initialization and cleanup log for the load-only stage:
+
+.. code-block:: console
+
+   python scripts/probe_ascendc_runtime.py \
+       --ntops-repo /path/to/ntops.lab \
+       --output-dir /persistent/results/loader-probe \
+       --stages load --loader-debug
+
+This Linux/glibc diagnostic sets ``LD_DEBUG=libs,files`` for the worker and its
+subprocesses. Each stage result records the worker ``pid`` and its ``loader_log``
+path, so compiler and Git subprocess logs can be distinguished from the Python
+worker's log. The parent retains its normal timeout and exit-status checks.
+The final ``calling fini`` record identifies a cleanup entry being entered;
+it does not by itself establish the failing function or root cause.
