@@ -340,6 +340,7 @@ extern "C" __global__ __aicore__ void {kernel_name}_kernel(
     return;
 #endif
     if (GetBlockIdx()!=0 || GetSubBlockIdx()!=0) {{ return; }}
+{"" if selected is not None else "    TPipe nt_scalar_pipe;"}
 {casts}
 {common.indent_block(task_body, "    ")}
 }}
@@ -492,8 +493,19 @@ def _ascendc_support(context: ModuleRenderContext, body: str) -> str:
 // Reserve the last 128 bytes of UB for scalar DMA scratch. The tile arena
 // is separately bounded at UB - 256 bytes; all GM accesses use DMA, not DCache.
 
+__aicore__ inline LocalTensor<uint8_t> nt_dma_scratch() {
+//CANN 8.1 exposes SetAddr, but not the three-argument LocalTensor constructor.
+	TBuffAddr address{};
+	address.dataLen = 32;
+	address.bufferAddr = 192*1024-128;
+	address.logicPos = static_cast<uint8_t>(TPosition::VECCALC);
+	LocalTensor<uint8_t> scratch;
+	scratch.SetAddr(address);
+	return scratch;
+}
 template<class T> __aicore__ inline T nt_dma_load(const __gm__ T* base, int64_t index) {
- LocalTensor<uint8_t> scratch(TPosition::VECCALC, 192*1024-128, 32);
+ //LocalTensor<uint8_t> scratch(TPosition::VECCALC, 192*1024-128, 32);
+ auto scratch = nt_dma_scratch();
  GlobalTensor<uint8_t> gm; gm.SetGlobalBuffer((__gm__ uint8_t *)(base+index));
  DataCopyExtParams copy{1,(uint32_t)sizeof(T),0,0,0};
  DataCopyPadExtParams<uint8_t> pad{false,0,0,0};
@@ -503,7 +515,8 @@ template<class T> __aicore__ inline T nt_dma_load(const __gm__ T* base, int64_t 
  return *((__ubuf__ T *)scratch.GetPhyAddr());
 }
 template<class T> __aicore__ inline void nt_dma_store(__gm__ T* base, int64_t index,T value) {
- LocalTensor<uint8_t> scratch(TPosition::VECCALC, 192*1024-128, 32);
+ //LocalTensor<uint8_t> scratch(TPosition::VECCALC, 192*1024-128, 32);
+ auto scratch = nt_dma_scratch();
  *((__ubuf__ T *)scratch.GetPhyAddr())=value;
  SetFlag<HardEvent::S_MTE3>(0); WaitFlag<HardEvent::S_MTE3>(0);
  GlobalTensor<uint8_t> gm; gm.SetGlobalBuffer((__gm__ uint8_t *)(base+index));
