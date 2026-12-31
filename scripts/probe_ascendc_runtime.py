@@ -20,10 +20,52 @@ import traceback
 from pathlib import Path
 
 
-STAGES = ("torch", "import", "load", "launch")
+DEFAULT_STAGES = ("torch", "import", "load", "launch")
+STAGES = DEFAULT_STAGES + ("compile",)
 TASK = "    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);\n"
 CUBE = "#ifdef __DAV_C220_CUBE__\n    return;\n#endif\n"
 GUARD = "    if (GetBlockIdx()!=0 || GetSubBlockIdx()!=0) { return; }\n"
+
+
+class _CompiledOnly(Exception):
+    """Stop after producing a library and before loading it."""
+
+
+def compile_only_binder(report, milestone):
+    """Create a diagnostic barrier at the native loading boundary."""
+    def stop_before_load(path, entrypoint, *, snapshot=False):
+        library = Path(path).resolve()
+
+        if not library.is_file():
+            raise RuntimeError("Compile-only barrier reached without a library.")
+
+        report["compiled_library"] = str(library)
+        report["entrypoint"] = entrypoint
+        report["native_bindings_skipped"] += 1
+        milestone("native_binding_skipped")
+
+        raise _CompiledOnly
+
+    return stop_before_load
+
+
+def install_native_stack(torch, report, *, requested):
+    """Keep Torch's native fatal-signal handler installed through Python exit."""
+    setter = getattr(getattr(torch, "_C", None), "_set_print_stack_traces_on_fatal_signal", None)
+    state = {"requested": requested, "available": callable(setter), "enabled": False,
+             "python_faulthandler_disabled": False}
+    report["native_stack"] = state
+
+    if not requested:
+        return
+
+    if not callable(setter):
+        raise RuntimeError("Torch native fatal-signal stack API is unavailable.")
+
+    faulthandler.disable()
+    state["python_faulthandler_disabled"] = True
+    setter(True)
+    state["enabled"] = True
 
 
 def empty_source(source):
@@ -168,19 +210,22 @@ def run_child(command, *, report_path, log_path, cwd, timeout, loader_debug=Fals
         "log": str(log_path),
         "worker_report": str(report_path),
         "last_milestone": worker.get("milestone"),
+        "native_stack": worker.get("native_stack"),
         "loader_debug": loader_debug,
         "loader_log": str(loader_path) if loader_debug and loader_path.is_file() else None,
     }
 
 
-def worker(stage, output, compiler, ntops):
+def worker(stage, output, compiler, ntops, *, native_stack=False):
     """Exercise one stage and permit normal interpreter teardown."""
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     faulthandler.enable(all_threads=True)
     report_path = output / "worker.json"
     report = {"stage": stage, "body_ok": False, "python": sys.executable,
               "python_version": sys.version, "scope": "empty-kernel diagnostic",
-              "add_correctness_validated": False, "performance_measured": False}
+              "add_correctness_validated": False, "performance_measured": False,
+              "native_stack": {"requested": native_stack, "available": None,
+                               "enabled": False, "python_faulthandler_disabled": False}}
 
     def milestone(name):
         report["milestone"] = name
@@ -239,18 +284,25 @@ def worker(stage, output, compiler, ntops):
         torch.npu.synchronize()
         torch.testing.assert_close(reference.cpu(), host_x + host_y, rtol=0, atol=0)
         report["torch_reference_passed"] = True
+        install_native_stack(torch, report, requested=native_stack)
+
+        if native_stack:
+            milestone("native_fatal_signal_handler_enabled")
 
         if stage != "torch":
             milestone("compiler_import")
             checked_module("ninetoothed", compiler)
 
-        if stage in {"load", "launch"}:
+        if stage in {"compile", "load", "launch"}:
             checked_module("ntops_lab", ntops)
             emitter = checked_module("ninetoothed.backends.emitters.ascendc", compiler)
             native = checked_module("ninetoothed.backends.materializers.ascendc", compiler)
+            common = checked_module("ninetoothed.backends.materializers.native", compiler)
             render_original = emitter.AscendCTarget.render_module
             wrapper_original = native._ascendc_wrapper
-            report.update(source_hooks=0, wrapper_hooks=0, suppressed_launches=0)
+            binder_original = common._bind_native_function
+            report.update(source_hooks=0, wrapper_hooks=0, suppressed_launches=0,
+                          native_bindings_skipped=0)
 
             def render_empty(target, context):
                 source = empty_source(render_original(target, context))
@@ -285,33 +337,56 @@ def worker(stage, output, compiler, ntops):
 
                 return suppressed
 
-            emitter.AscendCTarget.render_module = render_empty
-            native._ascendc_wrapper = diagnostic_wrapper
             sentinel = torch.full((17,), -123.25, dtype=torch.float32)
             out = sentinel.to("npu:0")
             torch.npu.synchronize()
+            emitter.AscendCTarget.render_module = render_empty
+            native._ascendc_wrapper = diagnostic_wrapper
+
+            if stage == "compile":
+                common._bind_native_function = compile_only_binder(report, milestone)
 
             try:
-                milestone("operator_import")
-                operator = checked_module("ntops_lab.kernels.pointwise.add", ntops)
-                milestone("compile_load" if stage == "load" else "compile_load_launch")
-                operator.kernel(x, y, out)
-                library = getattr(operator.kernel, "_library", None)
+                compiled_only = False
 
-                if not library or not Path(library).is_file():
-                    raise RuntimeError("No loaded native-library path recorded.")
+                try:
+                    milestone("operator_import")
+                    operator = checked_module("ntops_lab.kernels.pointwise.add", ntops)
+                    milestone("compile_only" if stage == "compile" else
+                              "compile_load" if stage == "load" else "compile_load_launch")
+                    operator.kernel(x, y, out)
+                except _CompiledOnly:
+                    if stage != "compile":
+                        raise
 
-                report["library"] = str(Path(library).resolve())
-                report["generated_source"] = getattr(operator.kernel, "_source", None)
+                    compiled_only = True
 
                 if not report["source_hooks"]:
                     raise RuntimeError("Empty-source hook did not execute.")
 
-                if not report["wrapper_hooks"]:
-                    raise RuntimeError("Native wrapper hook did not execute.")
+                if stage == "compile":
+                    if not compiled_only or not report["native_bindings_skipped"]:
+                        raise RuntimeError("Compile-only binding barrier did not execute.")
 
-                if stage == "load" and not report["suppressed_launches"]:
-                    raise RuntimeError("Load-only invocation was not suppressed.")
+                    if report["wrapper_hooks"] or report["suppressed_launches"]:
+                        raise RuntimeError("Compile-only probe unexpectedly reached a wrapper.")
+
+                    if not Path(report["compiled_library"]).is_file():
+                        raise RuntimeError("Compiled library is missing after the barrier.")
+                else:
+                    library = getattr(operator.kernel, "_library", None)
+
+                    if not library or not Path(library).is_file():
+                        raise RuntimeError("No loaded native-library path recorded.")
+
+                    report["library"] = str(Path(library).resolve())
+                    report["generated_source"] = getattr(operator.kernel, "_source", None)
+
+                    if not report["wrapper_hooks"]:
+                        raise RuntimeError("Native wrapper hook did not execute.")
+
+                    if stage == "load" and not report["suppressed_launches"]:
+                        raise RuntimeError("Load-only invocation was not suppressed.")
 
                 milestone("synchronize_and_sentinel")
                 torch.npu.synchronize()
@@ -320,6 +395,7 @@ def worker(stage, output, compiler, ntops):
             finally:
                 emitter.AscendCTarget.render_module = render_original
                 native._ascendc_wrapper = wrapper_original
+                common._bind_native_function = binder_original
 
         report["body_ok"] = True
         milestone("body_complete_waiting_for_normal_exit")
@@ -338,18 +414,22 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--ntops-repo", type=Path, required=True)
-    parser.add_argument("--stages", default=",".join(STAGES))
+    parser.add_argument("--stages", default=",".join(DEFAULT_STAGES))
     parser.add_argument("--timeout", type=float, default=180)
     parser.add_argument(
         "--loader-debug", action="store_true",
         help="Write child dynamic-loader activity to per-stage loader.PID logs.",
+    )
+    parser.add_argument(
+        "--native-stack", action="store_true",
+        help="Install Torch's native fatal-signal handler for interpreter teardown.",
     )
     parser.add_argument("--worker", choices=STAGES, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     stages = args.stages.split(",")
 
     if not stages or len(set(stages)) != len(stages) or any(s not in STAGES for s in stages):
-        parser.error("--stages requires distinct names from torch,import,load,launch")
+        parser.error("--stages requires distinct names from torch,import,compile,load,launch")
 
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
@@ -359,7 +439,7 @@ def main(argv=None):
     ntops = args.ntops_repo.resolve()
 
     if args.worker:
-        return worker(args.worker, output, compiler, ntops)
+        return worker(args.worker, output, compiler, ntops, native_stack=args.native_stack)
 
     output.mkdir(parents=True, exist_ok=True)
     summary_path = output / "summary.json"
@@ -370,7 +450,7 @@ def main(argv=None):
     summary = {"scope": "AscendC empty-kernel/process-exit diagnostic",
                "add_correctness_validated": False, "performance_measured": False,
                "planned_stages": stages, "loader_debug": args.loader_debug,
-               "stages": {}, "passed": False}
+               "native_stack": args.native_stack, "stages": {}, "passed": False}
     write_json(summary_path, summary)
 
     for stage in stages:
@@ -380,6 +460,10 @@ def main(argv=None):
         command = [sys.executable, "-u", "-X", "faulthandler", str(Path(__file__).resolve()),
                    "--worker", stage, "--output-dir", str(stage_dir),
                    "--ntops-repo", str(ntops)]
+
+        if args.native_stack:
+            command.append("--native-stack")
+
         result = run_child(
             command, report_path=stage_dir / "worker.json", log_path=stage_dir / "worker.log",
             cwd=stage_dir, timeout=args.timeout, loader_debug=args.loader_debug,

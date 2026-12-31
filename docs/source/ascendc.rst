@@ -97,3 +97,32 @@ path, so compiler and Git subprocess logs can be distinguished from the Python
 worker's log. The parent retains its normal timeout and exit-status checks.
 The final ``calling fini`` record identifies a cleanup entry being entered;
 it does not by itself establish the failing function or root cause.
+
+To separate compilation from loading, include the opt-in ``compile`` stage.
+It completes source generation and compilation, then stops immediately before
+binding the generated library. Unlike ``load``, it does not load that generated
+kernel library or construct its launch wrapper. The default four stages remain
+unchanged.
+
+For a heap error or fatal signal during process exit, an instrumented comparison
+can request Torch's native fatal-signal stack handler:
+
+.. code-block:: console
+
+   python scripts/probe_ascendc_runtime.py \
+       --ntops-repo /path/to/ntops.lab \
+       --output-dir /persistent/results/native-stack-probe \
+       --stages torch,import,compile,load --native-stack
+
+The worker verifies that the installed Torch build provides the native handler.
+After the reference calculation and before compiler import or native loading,
+this optional mode disables Python's faulthandler and installs Torch's native
+handler once. Disabling the Python handler prevents interpreter finalization
+from restoring its previous signal handlers over the native handler. This mode
+does not require debugger tracing, and fatal signals still count as failures.
+
+Inspect the earliest failed stage and its ``worker.log``. Native stack output is
+best effort: heap damage, subsequent signal-handler changes or library teardown
+can prevent a complete trace. The parent's timeout and exit-status checks remain
+the result criteria. These diagnostics do not bypass NPU shutdown or change
+the production backend's library ownership.

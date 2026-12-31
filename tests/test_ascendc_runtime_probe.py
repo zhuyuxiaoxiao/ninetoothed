@@ -3,11 +3,13 @@
 import importlib.util
 import os
 import platform
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -152,6 +154,9 @@ def test_help_needs_only_standard_library():
     assert result.returncode == 0, result.stderr
     assert "--ntops-repo" in result.stdout
     assert "--loader-debug" in result.stdout
+    assert "--native-stack" in result.stdout
+    assert PROBE.DEFAULT_STAGES == ("torch", "import", "load", "launch")
+    assert "compile" in PROBE.STAGES
 
 
 def _add_arrangement(x, y, out):
@@ -179,3 +184,109 @@ def test_empty_transform_accepts_real_ascendc_add_source():
     launcher = '\nextern "C" int launch_runtime_probe_transform('
     assert transformed[transformed.index(launcher):] == source[source.index(launcher):]
     assert "TPipe nt_scalar_pipe" not in transformed
+
+
+def test_compile_only_barrier_stops_real_materializer_before_cdll(tmp_path, monkeypatch):
+    import ninetoothed as nt
+    from ninetoothed.backends.materializers import native
+    from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest, cache
+
+    compilation = DEFAULT_COMPILER.compile(CompileRequest(
+        arrangement=_add_arrangement, application=_add_application,
+        tensors=tuple(nt.Tensor(shape=(17,), dtype=nt.float32) for _ in range(3)),
+        backend="ascendc", kernel_name="compile_barrier", max_num_configs=1,
+    ))
+    monkeypatch.setattr(cache, "_CACHE_ROOT", tmp_path / "cache")
+    monkeypatch.setattr(cache, "compilation_cache_key", lambda *args, **kwargs: "barrier")
+    monkeypatch.setattr(cache, "compilation_toolchain_identity", lambda compilation: {
+        "ascendc": {"available": True, "path": "fake-ccec", "arch": "dav-c220"}})
+    report = {"native_bindings_skipped": 0}
+    milestones = []
+    monkeypatch.setattr(native, "_bind_native_function", PROBE.compile_only_binder(
+        report, milestones.append))
+
+    def unexpected_cdll(*args, **kwargs):
+        pytest.fail("Compile-only diagnostic must not invoke CDLL.")
+
+    def fake_compile(source, library, **kwargs):
+        assert source.is_file()
+        library.write_bytes(b"diagnostic fake compiler output")
+
+    def unexpected_wrapper(*args):
+        pytest.fail("Compile-only diagnostic must not construct a launch wrapper.")
+
+    monkeypatch.setattr(native.ctypes, "CDLL", unexpected_cdll)
+
+    with pytest.raises(PROBE._CompiledOnly):
+        native.materialize_native_library(
+            compilation, source_suffix="ascendc", compile_library=fake_compile,
+            wrapper=unexpected_wrapper,
+        )
+
+    assert Path(report["compiled_library"]).is_file()
+    assert report["native_bindings_skipped"] == 1
+    assert milestones == ["native_binding_skipped"]
+
+
+def test_requested_native_stack_requires_available_api(monkeypatch):
+    calls = []
+    monkeypatch.setattr(PROBE.faulthandler, "disable", lambda: calls.append("disable"))
+    report = {}
+
+    with pytest.raises(RuntimeError, match="unavailable"):
+        PROBE.install_native_stack(SimpleNamespace(_C=SimpleNamespace()), report, requested=True)
+
+    assert not calls
+    assert report["native_stack"] == {
+        "requested": True, "available": False, "enabled": False,
+        "python_faulthandler_disabled": False}
+
+
+def test_native_stack_disables_python_handler_before_install(monkeypatch):
+    calls = []
+    monkeypatch.setattr(PROBE.faulthandler, "disable", lambda: calls.append("disable"))
+    torch = SimpleNamespace(_C=SimpleNamespace(
+        _set_print_stack_traces_on_fatal_signal=lambda flag: calls.append(("native", flag))))
+    report = {}
+    PROBE.install_native_stack(torch, report, requested=True)
+    assert calls == ["disable", ("native", True)]
+    assert report["native_stack"]["enabled"] is True
+    assert report["native_stack"]["python_faulthandler_disabled"] is True
+
+
+def test_native_stack_survives_python_finalization_for_dso_abort(tmp_path):
+    import torch
+
+    compiler = shutil.which("cc")
+
+    if compiler is None or not callable(getattr(torch._C, "_set_print_stack_traces_on_fatal_signal", None)):
+        pytest.skip("The destructor probe requires a C compiler and Torch's native API.")
+
+    source = tmp_path / "abort_at_exit.c"
+    library = tmp_path / "abort_at_exit.so"
+    source.write_text(
+        '#include <stdio.h>\n#include <stdlib.h>\n'
+        'extern int Py_IsInitialized(void);\n'
+        '__attribute__((destructor)) static void abort_at_exit(void) {\n'
+        '    fprintf(stderr, "PROBE_DTOR_PYTHON_INITIALIZED=%d\\n", Py_IsInitialized());\n'
+        '    fflush(stderr);\n    abort();\n}\n'
+    )
+    subprocess.run([compiler, "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
+    program = (
+        "import ctypes,importlib.util,json,resource,sys; from pathlib import Path; import torch; "
+        "resource.setrlimit(resource.RLIMIT_CORE,(0,0)); "
+        f"spec=importlib.util.spec_from_file_location('probe',{str(SCRIPT)!r}); "
+        "probe=importlib.util.module_from_spec(spec); spec.loader.exec_module(probe); "
+        "report={}; "
+        "probe.install_native_stack(torch,report,requested=True); "
+        f"library=ctypes.CDLL({str(library)!r}); "
+        "report['body_ok']=True; Path(sys.argv[1]).write_text(json.dumps(report))"
+    )
+    result = _run(tmp_path, program, timeout=20)
+    assert result["body_ok"] is True
+    assert result["passed"] is False
+    assert result["returncode"] == -signal.SIGABRT
+    log = (tmp_path / "worker.log").read_text()
+    assert "PROBE_DTOR_PYTHON_INITIALIZED=0" in log
+    assert "SIGABRT" in log
+    assert "FatalSignalHandler" in log
